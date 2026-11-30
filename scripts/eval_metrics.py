@@ -1,22 +1,9 @@
 #!/usr/bin/env python
-"""Three-way evaluation: the scoring code behind every results/*/eval*/metrics.txt.
+"""Evaluation of one checkpoint: identity and motion for three runs on the same prompts and seed
+(memory on, memory zeroed with MEM_ZERO_ALL=1, model before training), plus their VBench scores.
 
-Input: the videos of three arms generated on the same prompts and the same seed (memory active,
-memory zeroed with MEM_ZERO_ALL=1, unmodified model) and their VBench outputs. Output: the table.
-The title line carries no run name: the tables under results/ were relabelled from their folder.
-
-Per video and per arm:
-  motion    mean |x[t] - x[t-2]| in pixels (lag 2), which a period-2 flicker cannot inflate, and
-            lag 1 next to it: both near zero is a freeze, lag 2 near zero with lag 1 high is a
-            flicker. --optical_flow adds the Farneback flow magnitude as a cross-check.
-  identity  cos(DINO(frame 0), DINO(last frame)), and the whole curve against frame 0. DINOv2
-            ViT-B/14, loaded as model/twin_objective.py loads it.
-Per pair of arms, frame by frame on the same prompt and seed, so that only the arm differs:
-  memon vs memzero   what the memory injection changes, against the 0.18 noise floor
-  memzero vs stock   what the LoRA co-training alone changes
-VBench SC / BC / DD are collated for the three arms, then the thresholds below give a verdict.
-
-Standalone: it imports nothing from the training stack.
+  motion    mean pixel difference between frames t and t-2, and t and t-1
+  identity  cosine similarity of DINOv2 features between the first and the last frame
 """
 import argparse
 import glob
@@ -28,7 +15,7 @@ import sys
 import torch
 import torch.nn.functional as F
 
-# ----------------------------- PRE-REGISTERED THRESHOLDS -----------------------------
+# Thresholds
 NOISE_FLOOR = 0.18       # DINO cosine-distance: delta(memon,memzero) below this => memory made ~no difference
 FREEZE_LAG = 0.010       # normalized-[0,1] mean-abs pixel diff below this => "~0" motion
 VBENCH_PARITY_TOL = 0.02 # |arm - stock| on a VBench dimension within this => parity
@@ -41,7 +28,7 @@ VB_DIMS = {"subject_consistency": "SC", "background_consistency": "BC", "dynamic
 ARMS = ("memon", "memzero", "stock")
 
 
-# ----------------------------- DINO (matches _get_dino in model/twin_objective.py) -----------------------------
+# DINO
 _DINO = None
 
 
@@ -76,7 +63,7 @@ def dino_embed(frames01, device, batch=64):
     return torch.cat(out, 0)
 
 
-# ----------------------------- IO -----------------------------
+# Loading
 def load_video(path, device, small_hw=(120, 208)):
     """Returns:
        big01   [T,3,H,W] float in [0,1] on `device` (native res, for DINO),
@@ -117,7 +104,7 @@ def list_videos(d):
     return sorted(glob.glob(os.path.join(d, "*-*.mp4")), key=lambda p: _prompt_order(key_of(p)))
 
 
-# ----------------------------- VBench collation -----------------------------
+# VBench
 def collate_vbench(vbench_dir):
     """Newest results_*_<dim>_eval_results.json -> {SC,BC,DD: aggregate score or None}."""
     scores = {"SC": None, "BC": None, "DD": None}
@@ -135,7 +122,7 @@ def collate_vbench(vbench_dir):
     return scores
 
 
-# ----------------------------- per-arm processing -----------------------------
+# Per-run metrics
 def process_arm(name, vdir, device, small_hw, do_flow):
     """Returns dict: key -> {lag1,lag2,flow,id_cos,drift_curve,emb(cpu),small(cpu fp16)}."""
     res = {}
@@ -199,9 +186,7 @@ def arm_summary(arm):
     }
 
 
-# ----------------------------- decision (pre-registered) -----------------------------
-# Everything from here to main() is plain Python on the numbers computed above, so
-# tests/test_eval_report.py replays it against the tables published under results/.
+# Summary
 def compare_to_stock(s_on, s_stock, vb):
     """memon minus stock: per VBench dimension (None where a score is missing), whether every
     available dimension is within tolerance, the identity gap, and whether it is within
@@ -219,8 +204,8 @@ def compare_to_stock(s_on, s_stock, vb):
 
 
 def verdict_of(s_on, d_on_zero, noise_floor, vb_diffs, vb_par, drift_diff, drift_par):
-    """The pre-registered reading, tried in this order: frozen, flickering, memory without
-    effect, then memory active and at parity with, better than or worse than the stock model."""
+    """Checked in order: frozen, flickering, memory without effect, then memory compared with
+    the model before training."""
     still = s_on["lag2"] < FREEZE_LAG
     if still and s_on["lag1"] < FREEZE_LAG:
         return "FREEZE  (lag-2 ~0 AND lag-1 ~0: memon output is static)"
@@ -249,7 +234,7 @@ def render_report(summaries, vb, vb_diffs, on_zero, zero_stock, drift_diff, drif
     score = lambda x: f"{x:.4f}" if x is not None else "  n/a"
     rule = "=" * 92
     lines = [rule, "3-way memory eval  (memon | memzero=LoRA-drift-only | AF-stock)", rule,
-             f"pre-registered thresholds: NOISE_FLOOR(DINO cos-dist)={noise_floor}  FREEZE_LAG={FREEZE_LAG}  "
+             f"thresholds: NOISE_FLOOR(DINO cos-dist)={noise_floor}  FREEZE_LAG={FREEZE_LAG}  "
              f"VBENCH_PARITY_TOL={VBENCH_PARITY_TOL}  DRIFT_PARITY_TOL={DRIFT_PARITY_TOL}",
              "",
              f"{'arm':<10}{'n':>3}  {'lag1':>8}{'lag2(flkblind)':>16}{'flow':>9}  {'id_cos(f0,fL)':>14}"]
@@ -270,11 +255,11 @@ def render_report(summaries, vb, vb_diffs, on_zero, zero_stock, drift_diff, drif
               f"  delta(memzero, AF-stock) DINO cos-dist = {zero_stock[0]:.4f}   pixel-L2 = {zero_stock[1]:.4f}   "
               f"(n={zero_stock[2]} paired)   [pure LoRA co-train drift, attribution guard]",
               "", f"identity-drift(memon) - drift(stock) = {drift_diff}   (parity={drift_par})", "",
-              "-" * 92, f"VERDICT: {verdict}", "-" * 92]
+              "-" * 92, f"summary: {verdict}", "-" * 92]
     return "\n".join(lines)
 
 
-# ----------------------------- main -----------------------------
+# Main
 def parse_args():
     ap = argparse.ArgumentParser()
     for arm in ARMS:
