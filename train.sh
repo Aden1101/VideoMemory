@@ -1,5 +1,5 @@
 #!/bin/bash
-# Training launcher. The memory runs used 4 GPUs; two 48 GB cards also work.
+# Training launcher.
 #   bash train.sh                                    # run 1
 #   bash train.sh configs/runs/run3_write_evicted_stable.yaml 4
 

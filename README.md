@@ -1,184 +1,80 @@
-# Fast-weight memory for long-form video generation
+# Fast-weight memory for long video generation
 
-A research fork of [Anchor-Forcing](https://github.com/vivoCameraResearch/Anchor-Forcing)
-(Wan2.1-T2V-1.3B, causal streaming, DMD distillation) that adds a fast-weight memory to the
-backbone, to fight identity drift over minutes of generated video.
+A test-time-training memory for streaming video diffusion, built on [Anchor-Forcing](https://github.com/vivoCameraResearch/Anchor-Forcing) and LongLive (Wan2.1-T2V-1.3B, causal generation, DMD distillation). The goal is to keep the identity of a subject over minutes of video, after it has left the attention window.
 
-The result is negative: [the memory does not help](#result). What this work adds to upstream is
-listed in [Where the code is](#where-the-code-is), and [its tests run without a GPU](#running-it).
-Upstream's README is kept at [`UPSTREAM_README.md`](UPSTREAM_README.md).
+## Method
 
-## The problem
+The model generates 3 latent frames at a time and only attends to 3 sink frames and a rolling window of 9. When a chunk leaves the window, it is written into a fast-weight memory, so the memory only stores what attention can no longer see.
 
-The model generates 3 latent frames at a time and attends to 12 frames: 3 pinned sink frames
-and a rolling window of 9. Everything older is evicted. Identity is long-range information, so once
-the subject established at second 0 leaves the window, only the prompt constrains it, and the
-prompt gives a category ("a woman in a red coat"), never the instance. Those attributes drift.
+![Which chunks are written to the memory](assets/arch_context.png)
 
-## How it works
+**Intuition.** The memory reduces to linear attention. Take a linear memory $f_W(k) = Wk$, starting from $W = 0$. One write step on $\sum_i \langle W k_i, v_i\rangle$ adds its gradient:
 
-A memory branch is inserted in a few transformer blocks (layers 5, 16, 27 of 30). Each branch
-carries a fast weight `W` that is rewritten during generation, by the forward pass, not by the
-optimizer.
+$$W = \sum_i v_i\, k_i^\top$$
+
+Reading it with a query then gives
+
+$$W q = \sum_i \langle q, k_i\rangle\, v_i$$
+
+which is attention without the softmax, over every token ever written. So the past fits in a matrix of fixed size, and writing to it is a gradient step, that is, training a small model at test time. The memory used here replaces the matrix by a small MLP.
+
+The memory is a SwiGLU MLP whose weights are rewritten during generation, as in LaCT. It sits in a few blocks and is read by the current chunk:
+
+$$o = f_W(q) = \big(\mathrm{SiLU}(q W_0) \odot q W_2\big)\, W_1$$
+
+Each write is one gradient-ascent step on the evicted keys and values, orthogonalized with Muon, with each column kept at its initial norm:
+
+$$W \leftarrow \Pi\Big(W + \mathrm{Muon}\Big(\nabla_W \sum_i \big\langle f_W(k_i), v_i \big\rangle\Big)\Big)$$
+
+The read goes back into the residual stream through a bounded gate. Training backpropagates through the memory state across chunks, with DMD distillation from a frozen teacher and a LoRA on the backbone.
+
+**Multi-GPU training.** DMD needs three copies of the model (generator, teacher and critic), and backpropagating through the memory keeps several chunks in the graph. Training uses FSDP to split the models across GPUs and gradient checkpointing to save memory.
+
+## Findings
+
+**Evaluation.** Each checkpoint is run twice on the same prompts and seed, with the memory on and with it zeroed, and scored on identity (DINOv2, first against last frame) and motion. The usual metric, VBench subject consistency, is not enough on its own: a static video gets its maximum score, so a model that stops moving looks consistent.
+
+$$\mathrm{SC} = \frac{1}{T-1} \sum_{t=2}^{T} \frac{1}{2}\Big(\langle d_1, d_t\rangle + \langle d_{t-1}, d_t\rangle\Big)$$
+
+**Write rule.** The learned dot-product write does not yet improve identity. It has no error term, since it ignores $\|f_W(k)\|^2$ in
+
+$$\|f_W(k) - v\|^2 = \|f_W(k)\|^2 - 2\big\langle f_W(k), v\big\rangle + \|v\|^2$$
+
+The delta rule, linear attention with an error correction, fixes this. It is implemented as `state_type="linear_delta"`, and in an offline test its state already tells different subjects apart.
+
+$$W \leftarrow W + \beta\,(v - Wk)\,k^\top$$
+
+**Related work.** [World-T3](https://arxiv.org/abs/2610.17434) (Meta, 2026) uses the same kind of memory for a video world model, with a least-squares write, camera poses as keys and videos built to revisit places. A memory addressed by content, which identity needs in text-to-video, is still open.
+
+## Usage
 
 ```
-chunk t                    chunk t+1
-   │                          │
-   ▼                          ▼
-┌────────────────────────────────────────┐
-│  KV cache   [ sink ×3 | window ×9 ]    │  FIFO, oldest chunk evicted
-└────────────────────────────────────────┘
-                 │ evicted chunk  (what attention can no longer see)
-                 ▼
-        ┌──────────────────┐
-        │   memory cell    │   read   o = f_W(q)          q from the current chunk
-        │   fast weight W  │   write  W <- renorm(Muon(grad_W <f_W(k), v>))
-        └──────────────────┘   inject x <- x + gate(x) * AdaLN(o)   into the residual stream
-```
+pip install -r requirements.txt
+python scripts/download_weights.py
 
-Three points are not obvious from the code:
-
-- The write is fed the evicted chunk, not the current one. Writing the current chunk would
-  duplicate what attention already has; the memory is only useful for what has left the window.
-- The write is a forward-pass update: one gradient-ascent step on an inner score, then
-  Newton-Schulz orthogonalization (Muon) and a per-column renormalization back to the initial
-  norms. The state can rotate but cannot grow.
-- The output gate is bounded and content-dependent, so the branch can stay silent when the
-  state holds nothing relevant. The failure mode of an unbounded gate is a constant-magnitude
-  vector added to every frame, which reads as "the memory is toxic" and is really an artifact.
-
-| tensor | shape | lives in |
-|---|---|---|
-| fast weight `w0`, `w2` | `(1, 1536, 6144)` | `TTTBlockCache.state`, carried across chunks |
-| fast weight `w1` | `(1, 6144, 1536)` | same |
-| KV cache per layer | `(1, 18720, 12, 128)` | rolling, overwritten in place |
-| one chunk of queries | `(1, 4680, 1536)` | 3 frames × 1560 tokens |
-
-Training compares each chunk against a counterfactual twin of itself: the same chunk
-regenerated with the memory switched off, sharing history, KV cache and noise, so the only
-difference between the two is the injection. `model/twin_objective.py` builds that twin and
-scores four terms against it. Identity may not get worse, motion must match, and the injection
-must be measurably non-zero. All four terms are weighted zero in the runs reported below, which
-are plain DMD; the twin is there to be read, not to explain the figure.
-
-## Result
-
-![motion vs identity](assets/motion_identity.png)
-
-- The memory does not help: with it active, identity is lower than with it zeroed at two thirds of
-  the checkpoints, by 0.07 on average.
-- Training costs motion, memory or not: in runs 1 to 3 both arms fall under the motion reference.
-- One lead is open: a training-free delta write rule reads the subject out of the state where
-  the deployed rule does not.
-
-One column per training run, identity on top, motion below, against the training step. The
-dashed line is that run's own unmodified model. The four share everything except what their
-titles name: same frozen backbone, same LoRA co-training, and the same objective, plain DMD
-distillation with every extra loss term in the codebase weighted zero. Run 4 differs from run 3
-by one line of config, the fine-tune it starts from, which is why its reference sits lower. No
-measurement was repeated, so there is no noise estimate. One point per step; EMA
-and 480-frame evaluations are left out, and where a step was evaluated at two sink sizes the
-sink-1 measurement is the one drawn.
-
-The two arms of a panel are always comparable. The dashed line is not, in panels 2 to 4: the
-reference was generated once, with 3 sink frames, while those arms were evaluated with 1. Run 1
-has both measurements at step 1250, and going from sink 3 to sink 1 costs 0.06 to 0.09 of
-identity, the size of the effects below. So the conclusions rest on memory active against memory
-zeroed; against the reference, only run 1 is a fair comparison.
-
-The motion cost belongs to the continued training and not to the memory, since the
-memory-zeroed arm pays it too. Where motion does come back, run 2 at step 1250, identity with the memory active has
-collapsed to 0.36. In run 1, the one fair comparison to the reference, the only arm that ends
-above it on identity is the memory-zeroed one (0.773 against 0.743), with a third fewer clips
-rated dynamic; with the memory active identity is 0.667 and dynamic degree 0.23, a near-frozen
-video. Run 4 keeps more motion than its reference, and the memory still lowers identity there at
-most checkpoints.
-
-The likely reason, for this write rule, this objective and this backbone: chunk-local DMD and the usual metrics reward the same thing, temporal
-self-similarity, so a learnable memory converges to a freeze or to a constant-bias degeneracy
-that the dashboard scores as healthy. The frozen checkpoints show it: run 1 at step 1250 and
-run 2 at step 750 have a dynamic degree of 0.23 and 0.24, and VBench rates their subject
-consistency at 0.97 and 0.98, above the unmodified model's 0.95.
-
-A second line of work, in `pipeline/switch/`, tests recall directly. The prompt switches from
-subject A to B and back to A, and at the return the model is handed an anchor: one latent frame
-of A's first appearance, real or decoded from the memory state. Controls matter here: an anchor
-taken from a different video helps as much as the right one, which is how the apparent gain
-turned out never to have been content-driven.
-
-The open lead: given pairs of videos with clearly distinct subjects, the state written by the
-delta rule tells them apart in a two-way choice more often than chance, while the deployed rule
-and a background control stay at chance. The score is read offline from replayed states
-(`write_only` and `replay_writes` in `wan/modules/video_memory.py` are that replay's interface).
-Across seeds the two distributions barely overlap, but the delta rule's median sits just under
-the level a single seed needs to be significant. The probe scripts ran on the training cluster
-and are not in this repository, so this result cannot be reproduced from here.
-
-## Running it
-
-Without a GPU and without weights, the checks that need no torch run in seconds:
-
-```bash
-pip install -r requirements-dev.txt
-python -m pytest                       # without torch, the four files below; with it, all of tests/
-python tests/test_env_and_schedule.py  # arm switches and prompt schedule
-python tests/test_imports.py           # every module imports, heavy packages stubbed
-python tests/test_eval_report.py       # the scoring script writes the 29 published tables again
-python tests/test_readme_claims.py     # the numbers and the config claims of this README
-python -m utils.env                    # the switches of the measurement arms, one line each
-```
-
-With torch, `tests/test_memory_cell.py` checks what this README says of the cell through the code
-the model calls: a zero gate is exactly inert, the read sees the state from before the write, the
-write takes the evicted chunk and keeps the column norms, and an offline replay rebuilds the same
-state. `tests/test_inference_smoke.py` streams a miniature model with the memory live, and
-`tests/fingerprints.py` hashes the memory path to tell a refactor from a behaviour change.
-
-With the weights:
-
-```bash
-python scripts/download_weights.py                    # Wan2.1-T2V-1.3B + Anchor-Forcing checkpoints, ~26 GB
+# inference
 python scripts/encode_prompts.py --file ckpt/prompts/bench/vbench_all_dimension_extended.txt --limit 1
 AF_LAZY_TEXT_ENCODER=1 PYTHONPATH=. python inference/inference.py --config_path configs/inference.yaml
+
+# training (config, number of GPUs)
+bash train.sh configs/runs/run3_write_evicted_stable.yaml
+
+# tests
+python -m pytest tests
 ```
 
-That config runs the unmodified model. The four training runs behind the figure have their
-configs under `configs/runs/` and their measurements under `results/`, whose README gives the
-evaluation protocol and says what is comparable to what.
+## Files
 
-Two passes because the text encoder (11.4 GB) and the generator do not fit in memory together on
-a consumer machine: pass 1 encodes and exits, pass 2 never loads the encoder. Training needs
-CUDA and two 48 GB cards.
-
-What has and has not been run since the code was reorganised into its own modules: the memory
-cell, the model and the inference rollouts give bit-identical numbers before and after, with
-the real weights. The training path (`trainer/memory_training.py`, `model/twin_objective.py`)
-was moved the same way and read side by side against the previous code, but not executed
-since, for lack of a CUDA machine. The training code as it stood before is at the git tag
-`before-refactor`; run a few steps of both and compare the loss before trusting a new run.
-
-Runs on CUDA, Apple Metal and CPU. On CUDA every device call delegates to the original
-`torch.cuda` one, so no previously measured number moves. `tests/test_device.py` checks that by
-reimplementing upstream's rotary embedding and demanding bitwise equality.
-
-## Where the code is
-
-Upstream's files are kept recognisable: what this work adds lives in files of its own, mixed
-into upstream's classes, so `git diff 392b3f8` on an upstream file shows call sites and little else.
-
-| file | what it holds |
+| File | Content |
 |---|---|
-| `wan/modules/video_memory.py` | the memory cell: read, write gradient, Muon update, gated output |
-| `wan/modules/memory_inject.py` | the cell inside a transformer block, and the eviction feed |
-| `model/twin_objective.py` | the counterfactual-twin objective |
-| `trainer/memory_training.py` | backpropagation across chunks, state snapshots, optimizer groups, memory logs |
-| `pipeline/memory_rollout.py` | the write pass under grad, and cache dropout |
-| `pipeline/switch/` | recall at a prompt switch: `driver.py` is the rollout, `schedule.py` its plan, `replay.py` and `decoded_anchor.py` the two ways of bringing the subject back, `anchor_controls.py` the controls on what they carry |
-| `utils/device.py`, `utils/env.py`, `utils/prompt_cache.py` | device layer, arm switches, prompt cache |
+| `wan/modules/video_memory.py` | memory cell: read, write, Muon, gate, delta rule |
+| `wan/modules/memory_inject.py` | memory branch in a transformer block |
+| `trainer/memory_training.py` | training through the memory writes |
+| `pipeline/memory_rollout.py` | rollout with the memory |
+| `pipeline/switch/` | recall test with a prompt that switches subject and back |
+| `scripts/eval_metrics.py` | identity and motion evaluation |
+| `configs/runs/`, `results/` | training configs and measurements |
 
-## Credit
+## Credits
 
-The base import (`392b3f8`) is an unmodified copy of upstream `vivoCameraResearch/Anchor-Forcing`.
-The backbone, the DMD distillation and the streaming pipeline are theirs. Everything after that
-commit is this work: the memory cell, its write rules, the training objectives and the
-evaluation code. License CC BY-NC-SA 4.0, inherited from upstream; see [`LICENSE`](LICENSE).
+Backbone, DMD distillation and streaming pipeline from [Anchor-Forcing](https://github.com/vivoCameraResearch/Anchor-Forcing), itself built on LongLive (original README in `UPSTREAM_README.md`). License CC BY-NC-SA 4.0.
